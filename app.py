@@ -170,7 +170,8 @@ class DinamikaApp:
 
         # Переменные для привязок слоёв к тарировкам
         self.layer_calibration_mapping = {}  # {layer_name: calibration_file_path}
-        self.mapping_widgets = {}  # {layer_name: (label, file_label, button)}
+        self.mapping_widgets = {}  # {layer_name: (label, file_label, combo, button)}
+        self.loaded_calibration_files = set()  # История всех загруженных файлов тарировки
 
         # Переменные для выбора участка вручную
         self._manual_zone_selection_active = False
@@ -179,6 +180,9 @@ class DinamikaApp:
         self._manual_zone_press_id = None
         self._manual_zone_release_id = None
         self._manual_zone_motion_id = None
+        
+        # Timer для отложенного пересчёта после смены датчика
+        self._calib_recalc_timer = None
 
         # Хранилище для toast-уведомлений
         self._toasts = []
@@ -1239,6 +1243,9 @@ class DinamikaApp:
                 # Загружаем тарировку для слоя
                 self.loader.load_calibration_for_layer(str(calib_file), layer_name)
                 self.layer_calibration_mapping[layer_name] = str(calib_file)
+                
+                # Добавляем файл в историю загруженных
+                self.loaded_calibration_files.add(str(calib_file))
             
             # Обновляем панель привязок
             self._update_mapping_panel()
@@ -1282,6 +1289,14 @@ class DinamikaApp:
                      font=("Segoe UI", 9, "italic")).pack(padx=8, pady=8)
             return
         
+        # Добавляем текущие файлы в историю
+        for calib_file in self.layer_calibration_mapping.values():
+            if calib_file:
+                self.loaded_calibration_files.add(calib_file)
+        
+        # Используем историю всех загруженных файлов
+        loaded_files_list = sorted(list(self.loaded_calibration_files))
+        
         # Заголовок
         header_frame = ttk.Frame(self.mapping_content)
         header_frame.pack(fill=tk.X, padx=4, pady=(4, 2))
@@ -1304,13 +1319,32 @@ class DinamikaApp:
             file_label = ttk.Label(row_frame, text=file_name, font=("Segoe UI", 8))
             file_label.pack(side=tk.LEFT, padx=2, fill=tk.X, expand=True)
             
-            # Кнопка изменения
+            # Выпадающий список с загруженными файлами
+            file_var = tk.StringVar(value=file_name)
+            file_combo = ttk.Combobox(row_frame, textvariable=file_var,
+                                     values=[Path(f).name for f in loaded_files_list],
+                                     state="readonly", width=20, font=("Segoe UI", 9))
+            file_combo.pack(side=tk.RIGHT, padx=2)
+            
+            # Привязываем событие выбора файла
+            def on_file_changed(layer=layer_name, combo=file_combo):
+                selected_name = combo.get()
+                # Находим полный путь по имени файла
+                for full_path in loaded_files_list:
+                    if Path(full_path).name == selected_name:
+                        self._change_layer_calibration_to_file(layer, full_path)
+                        break
+            
+            file_combo.bind("<<ComboboxSelected>>", lambda e, cb=file_combo, ln=layer_name: 
+                          on_file_changed(layer=ln, combo=cb))
+            
+            # Кнопка изменения (загрузить новый файл)
             change_btn = ttk.Button(row_frame, text="Изменить", 
                                    command=lambda ln=layer_name: self._change_layer_calibration(ln),
                                    style="Toolbar.TButton")
             change_btn.pack(side=tk.RIGHT, padx=2)
             
-            self.mapping_widgets[layer_name] = (layer_label, file_label, change_btn)
+            self.mapping_widgets[layer_name] = (layer_label, file_label, file_combo, change_btn)
     
     def _change_layer_calibration(self, layer_name):
         """Изменение файла тарировки для конкретного слоя."""
@@ -1321,12 +1355,19 @@ class DinamikaApp:
         if not path:
             return
         
+        self._change_layer_calibration_to_file(layer_name, path)
+    
+    def _change_layer_calibration_to_file(self, layer_name, calib_file):
+        """Смена тарировки слоя на указанный файл."""
         try:
             self.status_var.set(f"Загрузка тарировки для {layer_name}...")
             
+            # Добавляем файл в историю загруженных
+            self.loaded_calibration_files.add(calib_file)
+            
             # Загружаем новую тарировку
-            self.loader.load_calibration_for_layer(path, layer_name)
-            self.layer_calibration_mapping[layer_name] = path
+            self.loader.load_calibration_for_layer(calib_file, layer_name)
+            self.layer_calibration_mapping[layer_name] = calib_file
             
             # Обновляем панель привязок
             self._update_mapping_panel()
@@ -1679,6 +1720,18 @@ class DinamikaApp:
         self._show_toast("Очистка завершена", "Все данные были успешно очищены. Можно загружать новые файлы.", duration_ms=2000)
 
     def _update_calib_selection_panel(self):
+        # Сохраняем текущие выбранные значения перед пересозданием панели
+        saved_values = {}
+        for layer_name, widgets in self._calib_sel_widgets.items():
+            try:
+                saved_values[layer_name] = {
+                    "sensor": widgets["sensor_var"].get(),
+                    "left": float(widgets["left_var"].get().replace(",", ".")),
+                    "right": float(widgets["right_var"].get().replace(",", ".")),
+                }
+            except (ValueError, KeyError):
+                pass
+        
         for w in self.calib_sel_inner.winfo_children():
             w.destroy()
         self._calib_sel_widgets.clear()
@@ -1731,6 +1784,14 @@ class DinamikaApp:
                         "manual_range": False,
                         "magnet_x": magnet_x,
                     }
+                
+                # Восстанавливаем сохранённые значения если они есть
+                if layer_name in saved_values:
+                    saved = saved_values[layer_name]
+                    info["sensor"] = saved["sensor"]
+                    info["range_left"] = saved["left"]
+                    info["range_right"] = saved["right"]
+                
                 self._add_calib_sel_row(layer_name, sensor_names, info)
             loaded = len(self.loader.per_layer_calib)
             total = len(self.loader.dynamics_channels)
@@ -1751,6 +1812,14 @@ class DinamikaApp:
                     "manual_sensor": False,
                     "manual_range": False,
                 }
+            
+            # Восстанавливаем сохранённые значения для глобальной калибровки
+            if "Все слои" in saved_values:
+                saved = saved_values["Все слои"]
+                info["sensor"] = saved["sensor"]
+                info["range_left"] = saved["left"]
+                info["range_right"] = saved["right"]
+            
             self._add_calib_sel_row("Все слои", sensor_names, info, is_global=True)
             self.calib_sel_info_label.configure(text="Общая тарировка  |  ▬ — выбор на графике")
 
@@ -1811,9 +1880,14 @@ class DinamikaApp:
             "auto_right": auto_right,
         }
         
-        # Добавляем привязку для обновления метки режима при изменении значений
+        # Добавляем привязку для обновления метки режима и отложенного пересчёта
         def on_manual_change(*args):
             self._update_calib_row_mode(layer_name)
+            # Отменяем предыдущий запланированный пересчёт
+            if hasattr(self, '_calib_recalc_timer') and self._calib_recalc_timer is not None:
+                self.root.after_cancel(self._calib_recalc_timer)
+            # Запускаем новый пересчёт через 500мс
+            self._calib_recalc_timer = self.root.after(500, self.calculate)
         
         sensor_var.trace_add("write", on_manual_change)
         left_var.trace_add("write", on_manual_change)
@@ -2951,12 +3025,19 @@ class DinamikaApp:
                 messagebox.showwarning("Внимание", "В выбранном диапазоне нет данных")
                 return
 
-        # Вычисляем функцию тренда: |Слой 1| + Слой 6
+        # Вычисляем функцию тренда: |Слой 1| + |Слой 6|
         # Находим участок с наибольшим пиком только для 6 слоя
         # Из 1 слоя берём значения в тех же точках, что и пик 6 слоя
         # Индексы: Слой 1 = индекс 0, Слой 6 = индекс 5
         layer1_data = defs[:, 0]  # первый слой
         layer6_data = defs[:, 5]  # шестой слой
+        
+        # Отладочный вывод диапазона значений
+        print(f"[DEBUG TREND] Слой 1: min={np.min(layer1_data):.6f}, max={np.max(layer1_data):.6f}, mean={np.mean(layer1_data):.6f}")
+        print(f"[DEBUG TREND] Слой 6: min={np.min(layer6_data):.6f}, max={np.max(layer6_data):.6f}, mean={np.mean(layer6_data):.6f}")
+        print(f"[DEBUG TREND] |Слой 1|: min={np.min(np.abs(layer1_data)):.6f}, max={np.max(np.abs(layer1_data)):.6f}")
+        print(f"[DEBUG TREND] |Слой 6|: min={np.min(np.abs(layer6_data)):.6f}, max={np.max(np.abs(layer6_data)):.6f}")
+        print(f"[DEBUG TREND] Сумма |Слой1| + |Слой6|: min={np.min(np.abs(layer1_data) + np.abs(layer6_data)):.6f}, max={np.max(np.abs(layer1_data) + np.abs(layer6_data)):.6f}")
 
         def find_peak_region(data):
             """Находит участок от начала роста до окончания спада наибольшего пика."""
@@ -2995,8 +3076,8 @@ class DinamikaApp:
         layer1_at_peak = layer1_data[layer6_peak]
 
         # Создаём два массива тренда:
-        # 1. trend_data - для левого графика (старая формула: |Слой6 + Слой1_at_peak|)
-        # 2. trend_data_calculated - для правого графика (расчетная: |Слой1| + |Слой6|)
+        # 1. trend_data - для левого графика (только участок пика)
+        # 2. trend_data_calculated - для правого графика (ВСЕ точки: |Слой1| + |Слой6|)
         trend_data = np.zeros_like(x)
         trend_data_calculated = np.zeros_like(x)
 
@@ -3006,34 +3087,46 @@ class DinamikaApp:
 
         # Для каждой точки проверяем, входит ли она в участок пика 6 слоя
         for i in range(len(x)):
-            # Если точка в участке пика 6 слоя
+            # Левый график: только участок пика
             if layer6_start <= i <= layer6_end:
-                # Левый график: |Слой6| + |Слой1| (модули складываются)
                 trend_data[i] = np.abs(layer6_data[i]) + np.abs(layer1_data[i])
-                
-                # Правый график: та же расчетная формула
-                trend_data_calculated[i] = np.abs(layer1_data[i]) + np.abs(layer6_data[i])
+            
+            # Правый график: ВСЕ точки суммируются
+            trend_data_calculated[i] = np.abs(layer1_data[i]) + np.abs(layer6_data[i])
         
         # Запоминаем исходные пиковые значения
         original_peak_value = np.max(trend_data)
         original_peak_calc_value = np.max(trend_data_calculated)
+        
+        print(f"[DEBUG TREND] Участок пика 6 слоя: индексы [{layer6_start}:{layer6_end}] из {len(x)} точек")
+        print(f"[DEBUG TREND] Левый график (только пик): ненулевых точек={np.sum(trend_data != 0)}, max={original_peak_value:.6f}")
+        print(f"[DEBUG TREND] Правый график (все точки): ненулевых точек={np.sum(trend_data_calculated != 0)}, max={original_peak_calc_value:.6f}")
 
         # Применяем полиномиальную аппроксимацию к расчетному тренду
         # для построения графика с приведенным пиком (правый график)
         trend_fit_calculated = np.zeros_like(trend_data_calculated)
-        mask_nonzero_calc = trend_data_calculated != 0
         
-        if np.sum(mask_nonzero_calc) > poly_degree:
-            x_nonzero_calc = x[mask_nonzero_calc]
-            y_nonzero_calc = trend_data_calculated[mask_nonzero_calc]
-            
-            coeffs_calc = np.polyfit(x_nonzero_calc, y_nonzero_calc, poly_degree)
+        # Проверяем есть ли достаточно точек для полинома
+        if len(x) > poly_degree:
+            # Строим полином
+            coeffs_calc = np.polyfit(x, trend_data_calculated, poly_degree)
             poly_func_calc = np.poly1d(coeffs_calc)
-            trend_fit_calculated[mask_nonzero_calc] = poly_func_calc(x_nonzero_calc)
+            poly_values = poly_func_calc(x)
             
-            # Восстанавливаем исходное пиковое значение
-            peak_idx_calc = np.argmax(trend_fit_calculated)
-            trend_fit_calculated[peak_idx_calc] = original_peak_calc_value
+            # Находим максимумы: полинома и исходных данных
+            poly_max = np.max(poly_values)
+            real_max = np.max(trend_data_calculated)
+            
+            # Вычисляем коэффициент масштабирования
+            if poly_max > 0:
+                scale_factor = real_max / poly_max
+            else:
+                scale_factor = 1.0
+            
+            # Применяем масштабирование ко ВСЕМ точкам полинома
+            trend_fit_calculated = poly_values * scale_factor
+            
+            print(f"[DEBUG TREND] Полином: max={poly_max:.6f}, Реальный: max={real_max:.6f}, Коэффициент: {scale_factor:.6f}")
         else:
             trend_fit_calculated = trend_data_calculated.copy()
 
@@ -3244,9 +3337,9 @@ class DinamikaApp:
         peak_x_calc = x[peak_idx_calc]
         peak_y_calc = trend_fit_calculated[peak_idx_calc]
         
-        # Строим полином расчетных данных
+        # Строим притянутый полином расчетных данных
         ax2.plot(x, trend_fit_calculated, '-', color='#dc2626', linewidth=2.5,
-                label=f'Полином {poly_degree} степени (пик: {peak_y_calc:.3f} мм)')
+                label=f'Полином {poly_degree} ст. (притянутый, пик: {peak_y_calc:.3f} мм)')
         
         ax2.set_xlabel("Путь, м", fontsize=11)
         ax2.set_ylabel("Тренд, мм", fontsize=11)
@@ -3674,7 +3767,10 @@ class DinamikaApp:
 
         # Извлекаем деформации в выбранном диапазоне
         mask = (x >= x_start) & (x <= x_end)
-        x_filtered = x[mask]
+        x_filtered_global = x[mask]  # Координаты в общей системе
+        
+        # Создаём локальные координаты от 0
+        x_filtered = x_filtered_global - x_filtered_global[0]
         
         # Получаем центрированные деформации
         data = self.deformation_analyzer.data
@@ -3703,7 +3799,7 @@ class DinamikaApp:
         largest_layer = np.argmin(peak_vals)
         largest_value = peak_vals[largest_layer]
         largest_idx = peak_indices[largest_layer]
-        largest_x = x_filtered[largest_idx]
+        largest_x = x_filtered[largest_idx]  # Используем локальные координаты
         largest_time = time_filtered[largest_idx]
         
         # Пиковая координата X (по самому большому пику)
@@ -3713,8 +3809,100 @@ class DinamikaApp:
         # Вертикальные значения в точке максимального пика
         vert_values = defs[largest_idx, :]
         
-        # Ра��ница между первым и последним слоем в точке пика
+        # Разницы между соседними слоями в точке пика
         delta_y_at_largest = np.diff(vert_values)
+        
+        # Пытаемся определить два пика для расчёта скорости
+        # Используем ТУ ЖЕ логику, что и в DeformationAnalyzer.zone_result()
+        first_two_peak_times = []
+        
+        # Используем самый нижний слой (последний)
+        bottom_layer_defs = defs[:, -1]
+        
+        # Алгоритм поиска двух последовательных под-участков с крупными амплитудами:
+        # 1. Найти старт и окончание крупной амплитуды (порог 30% от максимума)
+        # 2. Внутри каждого под-участка найти наибольшее значение отклонения
+        # 3. Если несколько максимумов подряд, взять последнее по времени
+        # 4. Найти два таких под-участка, использовать их пики для расчёта
+        
+        max_val = np.max(np.abs(bottom_layer_defs))
+        threshold = max_val * 0.3  # порог 30% от максимума
+        
+        # Находим все точки где сигнал превышает порог по абсолютной величине
+        above_threshold = np.where(np.abs(bottom_layer_defs) > threshold)[0]
+        
+        if len(above_threshold) > 0:
+            # Группируем соседние точки в под-участки (разрыв > 50 мс = новый участок)
+            # Вычисляем gap_points из dt_ms анализатора
+            dt_ms = self.deformation_analyzer.dt_ms
+            gap_points = max(1, int(round(50.0 / dt_ms)))
+            
+            sub_zones = []
+            start = above_threshold[0]
+            prev = above_threshold[0]
+            
+            for idx in above_threshold[1:]:
+                if idx - prev > gap_points:
+                    # Новый под-участок
+                    sub_zones.append((start, prev))
+                    start = idx
+                prev = idx
+            sub_zones.append((start, prev))
+            
+            # Для каждого под-участка находим пик (максимум по абсолютной величине, при нескольких - последний по времени)
+            sub_zone_peaks = []
+            for s, e in sub_zones:
+                # Находим максимальное значение по абсолютной величине в под-участке
+                abs_vals = np.abs(bottom_layer_defs[s:e+1])
+                max_val_zone = np.max(abs_vals)
+                # Находим все индексы где значение равно максимуму
+                max_indices = np.where(abs_vals == max_val_zone)[0]
+                # Берём последний по времени (последний индекс)
+                peak_local_idx = max_indices[-1]
+                peak_global_idx = s + peak_local_idx
+                sub_zone_peaks.append(peak_global_idx)
+            
+            # Если нашли хотя бы 2 под-участка, берём первые два
+            if len(sub_zone_peaks) >= 2:
+                first_peak_idx = sub_zone_peaks[0]
+                second_peak_idx = sub_zone_peaks[1]
+                first_two_peak_times = [time_filtered[first_peak_idx], time_filtered[second_peak_idx]]
+            elif len(sub_zone_peaks) == 1:
+                # Только один под-участок - ищем второй пик как локальный максимум внутри него
+                s, e = sub_zones[0]
+                abs_vals = np.abs(bottom_layer_defs[s:e+1])
+                peak_indices = []
+                for i in range(1, len(abs_vals) - 1):
+                    if abs_vals[i] > abs_vals[i-1] and abs_vals[i] > abs_vals[i+1]:
+                        if abs_vals[i] > threshold * 0.5:
+                            peak_indices.append(s + i)
+                
+                if len(peak_indices) >= 2:
+                    first_peak_idx = peak_indices[0]
+                    second_peak_idx = peak_indices[-1]
+                    first_two_peak_times = [time_filtered[first_peak_idx], time_filtered[second_peak_idx]]
+                else:
+                    first_two_peak_times = [time_filtered[sub_zone_peaks[0]], None]
+        
+        # Если не удалось, берём скорость из первого автоматического участка
+        if not first_two_peak_times or first_two_peak_times[0] is None:
+            for zone_data in self._deformation_zones:
+                # Проверяем является ли это автоматическим участком (индекс, а не словарь)
+                if isinstance(zone_data, int):
+                    # Автоматический участок - получаем его результаты
+                    zone_result = self.deformation_analyzer.zone_result(zone_data, speed_kmh)
+                    zone_times = zone_result.get('first_two_peak_times', [])
+                    if zone_times and len(zone_times) >= 2 and zone_times[0] is not None and zone_times[1] is not None:
+                        # Используем такое же соотношение времён для ручного участка
+                        dt_known = zone_times[1] - zone_times[0]
+                        duration_manual = time_filtered[-1] - time_filtered[0]
+                        # Масштабируем интервал пропорционально длине участка
+                        scale = duration_manual / zone_result['duration_ms'] if zone_result['duration_ms'] > 0 else 1.0
+                        dt_scaled = dt_known * scale
+                        # Размещаем два пика симметрично внутри участка
+                        t_center = (time_filtered[0] + time_filtered[-1]) / 2.0
+                        first_two_peak_times = [t_center - dt_scaled / 2.0, t_center + dt_scaled / 2.0]
+                        break
         
         # Создаём результат для нового участка с полным набором полей
         result = {
@@ -3724,16 +3912,16 @@ class DinamikaApp:
             't_start': time_filtered[0],
             't_end': time_filtered[-1],
             'duration_ms': time_filtered[-1] - time_filtered[0],
-            'x': x_filtered,
+            'x': x_filtered,  # Локальные координаты от 0
             'time': time_filtered,
             'defs': defs,
-            'x_start': x_start,
-            'x_end': x_end,
+            'x_start': 0.0,  # Начало всегда 0
+            'x_end': x_filtered[-1],  # Конец в локальных координатах
             'base': base,  # Базовый уровень (одномерный массив)
             'peak_x': peak_x,
             'peak_time': peak_time,
             'peak_vals': peak_vals,
-            'first_two_peak_times': [],  # Не вычисляем для ручных участков
+            'first_two_peak_times': first_two_peak_times,  # Вычисленные или взятые из известного участка
             'largest_layer': largest_layer,
             'largest_x': largest_x,
             'largest_time': largest_time,
@@ -4076,18 +4264,22 @@ class DinamikaApp:
             # Сортируем слои по порядку
             sorted_layers = _sort_layer_names(list(self.loader.per_layer_calib.keys()))
             
+            # Счётчик цветов для датчиков (не слоёв)
+            sensor_color_idx = 0
+            
             for ch_name in sorted_layers:
                 cal = self.loader.per_layer_calib[ch_name]
                 visible = True
                 if hasattr(self, '_channel_vars') and ch_name in self._channel_vars:
                     visible = self._channel_vars[ch_name].get()
                 if visible:
-                    # Используем цвет слоя, а не датчика
-                    layer_color = _get_layer_color(ch_name, sorted_layers)
+                    # Каждый датчик получает свой цвет
                     for tug_name, tug_vals in cal["tug"].items():
+                        sensor_color = CHANNEL_COLORS[sensor_color_idx % len(CHANNEL_COLORS)]
                         label = f"{ch_name} — {tug_name}"
                         self._plot_calib_rising_curve(
-                            self.disp_ax, cal["disp"], tug_vals, layer_color, label)
+                            self.disp_ax, cal["disp"], tug_vals, sensor_color, label)
+                        sensor_color_idx += 1
                     info = self.loader._per_layer_calib_info.get(ch_name)
                     if info:
                         r_left = info.get("range_left")
@@ -4549,7 +4741,9 @@ class DinamikaApp:
             # Заголовки
             ws_dyn.cell(row=1, column=1, value="Время, мсек")
             if self.loader.dynamics_channels:
-                for col_idx, ch_name in enumerate(self.loader.dynamics_channels.keys(), start=2):
+                # Сортируем каналы в правильном порядке
+                sorted_dynamics_names = _sort_layer_names(list(self.loader.dynamics_channels.keys()))
+                for col_idx, ch_name in enumerate(sorted_dynamics_names, start=2):
                     ws_dyn.cell(row=1, column=col_idx, value=ch_name)
             
             # Данные
@@ -4558,7 +4752,8 @@ class DinamikaApp:
                 for i in range(n_rows):
                     ws_dyn.cell(row=i + 2, column=1, value=self.loader.dynamics_time[i])
                     if self.loader.dynamics_channels:
-                        for col_idx, (ch_name, ch_data) in enumerate(self.loader.dynamics_channels.items(), start=2):
+                        for col_idx, ch_name in enumerate(sorted_dynamics_names, start=2):
+                            ch_data = self.loader.dynamics_channels[ch_name]
                             if i < len(ch_data):
                                 ws_dyn.cell(row=i + 2, column=col_idx, value=ch_data[i])
             
@@ -4593,7 +4788,12 @@ class DinamikaApp:
             logger.info(f"Лист 'Тарировка': per_layer_calib exists={self.loader.per_layer_calib is not None}")
             if self.loader.per_layer_calib:
                 logger.info(f"Лист 'Тарировка': количество слоев={len(self.loader.per_layer_calib)}")
-                for layer_name, calib_data in self.loader.per_layer_calib.items():
+                
+                # Сортируем слои в правильном порядке (1, 2, 3... а не 1, 10, 2)
+                sorted_layer_names = _sort_layer_names(list(self.loader.per_layer_calib.keys()))
+                
+                for layer_name in sorted_layer_names:
+                    calib_data = self.loader.per_layer_calib[layer_name]
                     disp_vals = calib_data.get("disp", [])
                     tug_data = calib_data.get("tug", {})
                     
@@ -4656,7 +4856,12 @@ class DinamikaApp:
                 if self.loader.result_channels:
                     logger.info(f"Лист 'Результат': количество каналов={len(self.loader.result_channels)}")
                     ws_result.cell(row=1, column=res_col, value="Перемещения по слоям")
-                    for ch_name, ch_data in self.loader.result_channels.items():
+                    
+                    # Сортируем слои в правильном порядке (1, 2, 3... а не 1, 10, 2)
+                    sorted_channel_names = _sort_layer_names(list(self.loader.result_channels.keys()))
+                    
+                    for ch_name in sorted_channel_names:
+                        ch_data = self.loader.result_channels[ch_name]
                         logger.info(f"  Канал '{ch_name}': type={type(ch_data)}, length={len(ch_data) if hasattr(ch_data, '__len__') else 'N/A'}")
                         ws_result.cell(row=2, column=res_col, value=ch_name)
                         time_col = 1  # Время уже в колонке 1
